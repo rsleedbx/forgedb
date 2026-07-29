@@ -6,6 +6,35 @@
 
 Multi-cloud, multi-engine database provisioning for LakeFlow Connect.
 
+## Install
+
+### From TestPyPI (pre-release)
+
+```bash
+pip install \
+  --index-url https://test.pypi.org/simple/ \
+  --extra-index-url https://pypi.org/simple/ \
+  forgedb==0.2.0
+```
+
+`--extra-index-url` is required because TestPyPI does not host most of forgedb's
+dependencies (`oracledb`, `boto3`, etc.); those resolve from production PyPI.
+
+### From PyPI (once promoted)
+
+```bash
+pip install forgedb
+```
+
+### Development (editable install from source)
+
+```bash
+git clone https://github.com/rsleedbx/forgedb2.git
+cd forgedb2
+python -m venv .venv && source .venv/bin/activate
+pip install -e .
+```
+
 ## First-time setup (local)
 
 Use this path on a new machine, after deleting Lima, or when reprovisioning from
