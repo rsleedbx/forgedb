@@ -1,15 +1,18 @@
-"""Unified Podman host registry — local and remote reached the same way.
+"""Unified Podman host registry — local and remote.
 
-A *host* is any machine that runs a Podman daemon: the local Podman Machine VM,
-the local Lima QEMU VM, or a remote Linux VM.  Every host is reached
-identically: SSH socket tunnel for the Podman API, and direct TCP for DB ports
-(gvproxy maps 127.0.0.1:port for local; NSG opens 30000-30063 for remote VMs).
+A *host* is any machine that runs a Podman daemon: the Linux host daemon,
+a local Lima VM on macOS, or a remote Linux VM.
 
-    HostSpec     value object describing one host (ssh endpoint + podman conn)
+    HostSpec     value object describing one host (transport endpoint + podman conn)
     resolve_host derive a HostSpec from --vm (remote) or the local backend
-    activate     open the SSH socket tunnel, register + select the connection
+    activate     select the correct Podman transport, register + select the connection
 
-``activate()`` sets the DB host via ``set_db_host()`` so readiness checks and
+Transport model (AGENTS.md):
+- native-podman (Linux): unix:// socket to the host daemon — no SSH, no VM.
+- Lima VMs (macOS):      unix:// socket forwarded by limactl — no SSH tunnel.
+- Remote VMs:            SSH socket tunnel to the remote Podman API socket.
+
+``activate()`` also sets the DB host via ``set_db_host()`` so readiness checks and
 configure calls use the correct direct-TCP endpoint without per-call threading.
 """
 
@@ -128,20 +131,58 @@ def _lima_ssh(vm: str) -> dict:
     }
 
 
+def _native_podman_socket_uri() -> str:
+    """Return the unix:// URI for the local host Podman daemon socket.
+
+    Detection order (first existing path wins):
+    1. CONTAINER_HOST / DOCKER_HOST env var, if already a unix:// URI.
+    2. Rootful socket: /run/podman/podman.sock
+    3. Rootless socket: /run/user/<uid>/podman/podman.sock
+
+    If no socket file exists yet, returns the best-guess path (rootless for
+    non-root, rootful for root) so the error surfaces as "Podman not running"
+    rather than falling back to an SSH tunnel.
+    """
+    for env_var in ("CONTAINER_HOST", "DOCKER_HOST"):
+        val = os.environ.get(env_var, "")
+        if val.startswith("unix://"):
+            return val
+
+    rootful = Path("/run/podman/podman.sock")
+    if rootful.exists():
+        return f"unix://{rootful}"
+
+    uid = os.getuid()
+    rootless = Path(f"/run/user/{uid}/podman/podman.sock")
+    if rootless.exists():
+        return f"unix://{rootless}"
+
+    # Neither socket exists yet — return the appropriate best-guess path.
+    # activate() will proceed and Podman will fail with a clear daemon error.
+    if uid == 0:
+        return f"unix://{rootful}"
+    return f"unix://{rootless}"
+
+
 def _local_host(mac_target: str) -> HostSpec:
     """Build the HostSpec for the local Podman host for *mac_target*.
 
     Supported backends:
-        Linux:  native-podman     — SSH to localhost (Podman daemon is on the host).
+        Linux:  native-podman     — host Podman daemon via unix socket (no SSH, no VM).
         macOS:  lima-rosetta2-podman — Lima VZ VM + Podman (default).
                 lima-qemu-podman     — Lima QEMU VM + Podman (explicit --target only).
                 native-podman on macOS is not supported — use a Lima backend instead.
     """
     mac_target = normalize_target(mac_target)
     if platform.system() != "Darwin":
-        # Linux: Podman runs natively on the host; SSH to localhost.
+        # Linux: talk to the host Podman daemon directly over its unix socket.
+        # No SSH tunnel is needed or wanted — see AGENTS.md transport policy.
+        uri = _native_podman_socket_uri()
+        sock_path = uri.removeprefix("unix://")
         return HostSpec(
             name="forgedb-native-podman",
+            # ssh.host = "127.0.0.1" is used by set_db_host() for DB port access only;
+            # it is never used to open a Podman API tunnel for native-podman.
             ssh={
                 "host": "127.0.0.1",
                 "port": 22,
@@ -149,7 +190,8 @@ def _local_host(mac_target: str) -> HostSpec:
                 "key_path": "",
             },
             podman_connection=CONNECTION_NATIVE_PODMAN,
-            remote_socket="/run/podman/podman.sock",
+            remote_socket=sock_path,
+            connection_uri=uri,
             mac_target=BACKEND_NATIVE_PODMAN,
             host_id="local",
         )
@@ -319,10 +361,16 @@ def host_from_blob(blob: dict) -> HostSpec:
 
 
 def activate(host: HostSpec) -> RemoteConnection:
-    """Open the Podman API SSH socket tunnel and select the connection (SSOT).
+    """Open the Podman API socket tunnel (or select host daemon) and pick the connection (SSOT).
+
+    Transport model:
+    - native-podman (Linux): unix:// host daemon socket — no SSH tunnel, no named connection.
+      set_connection(None) so CLI/SDK use the host default, matching resolve_target().
+    - Lima VMs (macOS):      unix:// forwarded by limactl — no SSH tunnel.
+    - Remote VMs:            SSH socket tunnel; named connection registered.
 
     Sets the direct-TCP DB host via ``set_db_host()``:
-    - Local (Podman Machine / Lima): ``"127.0.0.1"`` — gvproxy maps the port.
+    - Local (native-podman / Lima): ``"127.0.0.1"`` — gvproxy / host maps the port.
     - Remote VM: the VM's public FQDN — NSG opens port range 30000-30063.
     """
     rc = RemoteConnection(
@@ -335,6 +383,9 @@ def activate(host: HostSpec) -> RemoteConnection:
         remote_socket=host.remote_socket,
         connection_uri=host.connection_uri or None,
     )
+
+    is_native = host.mac_target == BACKEND_NATIVE_PODMAN and host.is_local
+
     if host.connection_uri:
         print(
             f"==> Podman transport: local unix socket ({host.connection_uri})",
@@ -347,10 +398,18 @@ def activate(host: HostSpec) -> RemoteConnection:
             print("==> Podman transport: local SSH tunnel", file=sys.stderr)
     else:
         print("==> Podman transport: remote SSH tunnel", file=sys.stderr)
+
     if not host.connection_uri:
         rc.ensure_socket_tunnel()
-    rc.register_podman_connection()
-    set_connection(rc.connection_name)
+
+    if is_native:
+        # native-podman uses the host default — no named connection to register.
+        # set_connection(None) matches resolve_target("native-podman") → None.
+        set_connection(None)
+    else:
+        rc.register_podman_connection()
+        set_connection(rc.connection_name)
+
     set_db_host(host.ssh["host"])
     set_runtime("podman")
     return rc

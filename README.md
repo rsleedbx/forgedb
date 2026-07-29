@@ -83,6 +83,8 @@ forgedb setup local-lima     # recreate Lima VM only (skip tool install)
 sudo apt install -y podman uidmap slirp4netns
 ```
 
+On Ubuntu, forgedb connects to Podman over its local unix socket (`/run/user/$UID/podman/podman.sock` or `/run/podman/podman.sock` for root) — no SSH tunnel to 127.0.0.1.
+
 ### Lima VM sizing (macOS)
 
 `forgedb setup local-lima` sizes `forgedb-lima-rosetta2-podman` to **half the host
