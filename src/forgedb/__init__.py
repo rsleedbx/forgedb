@@ -34,7 +34,7 @@ Database provisioning for LakeFlow Connect.
    when a full rebuild is explicitly requested.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # Disable the Ryuk reaper for all testcontainers usage in forgedb.
 # Ryuk kills containers on process exit — useful for test isolation in CI but

@@ -10,28 +10,17 @@ Multi-cloud, multi-engine database provisioning for LakeFlow Connect.
 
 ### From TestPyPI (pre-release)
 
-Use `uv` to avoid TestPyPI's inflated fake packages (e.g. `pymongo-10.10.10.10`,
-`FASTAPI-1.0`) shadowing the real ones. `--index-strategy unsafe-first-match`
-checks PyPI first; TestPyPI is only consulted for packages absent from PyPI
-(i.e. `forgedb` itself):
+The package metadata explicitly excludes known fake TestPyPI packages (`FASTAPI-1.0`,
+`pymongo-10.10.10.10`), so standard `uv` or `pip` installs work without special flags:
 
 ```bash
 uv pip install forgedb==0.2.0 \
-  --extra-index-url https://test.pypi.org/simple/ \
-  --index-strategy unsafe-first-match
+  --extra-index-url https://test.pypi.org/simple/
 ```
 
-If you must use plain `pip`, install `forgedb` without its dependencies first,
-then let pip resolve all dependencies from PyPI alone:
-
 ```bash
-pip install --no-deps \
-  --extra-index-url https://test.pypi.org/simple/ \
-  forgedb==0.2.0
-pip install fastapi uvicorn[standard] mcp pydantic pydantic-settings \
-  typer httpx pyyaml pandas "testcontainers[core]" "docker>=7.0.0" ansible-core \
-  boto3 azure-identity databricks-sdk google-auth \
-  psycopg2-binary oracledb pymysql pymongo ibm-db informix-driver mssql-python
+pip install forgedb==0.2.0 \
+  --extra-index-url https://test.pypi.org/simple/
 ```
 
 ### From PyPI (once promoted)
