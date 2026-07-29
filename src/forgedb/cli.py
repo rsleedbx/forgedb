@@ -1609,7 +1609,7 @@ def _host_min_ram(
 _setup_app = typer.Typer(
     cls=_OrderedGroup,
     no_args_is_help=True,
-    help="Environment setup — macOS workstation and remote Podman hosts.",
+    help="Environment setup — local workstation (macOS / Ubuntu) and remote Podman hosts.",
 )
 app.add_typer(_setup_app, name="setup", rich_help_panel="System")
 
@@ -1641,7 +1641,7 @@ def _system_check() -> None:
 
 @_setup_app.command("local")
 def _system_setup_local() -> None:
-    """Auto-detect local host setup. macOS also prepares Lima Rosetta2 backend."""
+    """Auto-detect local host setup. macOS installs via Homebrew; Ubuntu prints apt/curl hints."""
     from forgedb.system import run_setup, setup_local_lima
 
     run_setup(show_verification_commands=False)

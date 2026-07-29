@@ -41,10 +41,14 @@ pip install -e .
 ## First-time setup (local)
 
 Use this path on a new machine, after deleting Lima, or when reprovisioning from
-scratch. On macOS, `forgedb setup local` installs prerequisites from
-[`Brewfile`](Brewfile) and creates the Lima Rosetta2 Podman VM
-(`forgedb-lima-rosetta2-podman`) sized to half the host CPU and RAM. On Linux it
-checks tools and uses native Podman.
+scratch.
+
+**macOS** — `forgedb setup local` installs prerequisites from [`Brewfile`](Brewfile)
+and creates the Lima Rosetta2 Podman VM (`forgedb-lima-rosetta2-podman`) sized to
+half the host CPU and RAM.
+
+**Ubuntu (Linux)** — `forgedb setup local` checks for missing tools and prints
+`apt install` / `curl` commands. Podman runs natively; no VM is created.
 
 ```bash
 git clone https://github.com/rsleedbx/forgedb2.git
@@ -52,7 +56,7 @@ cd forgedb2
 python -m venv .venv && source .venv/bin/activate
 pip install -e .
 
-forgedb setup local          # tools + Lima VM (macOS) or tool check (Linux)
+forgedb setup local          # tools + Lima VM (macOS) or apt hints (Ubuntu)
 forgedb setup check          # read-only status
 
 forgedb sqlserver podman setup --version 2019   # one engine
@@ -60,17 +64,23 @@ forgedb sqlserver podman setup --version 2019   # one engine
 ./scripts_bash/create-all.sh
 ```
 
-Verify the Podman connection (macOS):
+**macOS** — verify the Podman connection:
 
 ```bash
 podman --connection forgedb-lima-rosetta2-podman info
 ```
 
-If `limactl` or `podman` is missing:
+If `limactl` or `podman` is missing on macOS:
 
 ```bash
 brew bundle --file Brewfile
 forgedb setup local-lima     # recreate Lima VM only (skip tool install)
+```
+
+**Ubuntu** — install Podman if missing:
+
+```bash
+sudo apt install -y podman uidmap slirp4netns
 ```
 
 ### Lima VM sizing (macOS)

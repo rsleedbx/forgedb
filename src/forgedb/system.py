@@ -11,7 +11,8 @@ Checks and optionally installs:
 
 Usage (via CLI):
     forgedb system check          # read-only status report
-    forgedb system setup          # status + offer to brew-install missing tools
+    forgedb system setup          # status + offer to brew-install missing tools (macOS)
+                                  # or print apt/curl hints (Ubuntu)
     forgedb system auth           # auth status only (no install)
     forgedb system aliases        # print recommended shell aliases
 """
@@ -24,6 +25,7 @@ import platform
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from forgedb.core.console import _fail, _info, _ok, _step, _warn
@@ -39,6 +41,41 @@ from forgedb.container.runtime_identity import (
 IS_MACOS = platform.system() == "Darwin"
 IS_APPLE_SILICON = IS_MACOS and platform.machine() == "arm64"
 IS_LINUX = platform.system() == "Linux"
+
+
+def linux_family() -> str:
+    """Return the Linux distro family from /etc/os-release.
+
+    Returns one of:
+      "debian"  — Ubuntu, Debian, Linux Mint, Pop!_OS, etc.
+      "rhel"    — RHEL, CentOS, Fedora, Rocky, AlmaLinux, etc.
+      "unknown" — anything else or non-Linux host
+
+    Reading /etc/os-release is the portable standard; it ships on all modern
+    distros and is specified by the os-release(5) man page / freedesktop.org.
+    We check both ID and ID_LIKE so derived distros (e.g. Ubuntu → debian,
+    Fedora → rhel) are correctly classified.
+    """
+    if not IS_LINUX:
+        return "unknown"
+    try:
+        text = Path("/etc/os-release").read_text()
+    except OSError:
+        return "unknown"
+    ids: set[str] = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(("ID=", "ID_LIKE=")):
+            _, _, value = line.partition("=")
+            value = value.strip().strip('"').lower()
+            ids.update(value.split())
+    debian_ids = {"debian", "ubuntu", "linuxmint", "pop", "elementary", "kali", "raspbian"}
+    rhel_ids = {"rhel", "centos", "fedora", "rocky", "almalinux", "ol", "amzn", "sles"}
+    if ids & debian_ids:
+        return "debian"
+    if ids & rhel_ids:
+        return "rhel"
+    return "unknown"
 
 
 def _host_ncpu() -> int:
@@ -173,10 +210,17 @@ def step_runtime() -> bool:
         _ok(f"podman — {_tool_version('podman')}")
     else:
         _fail("podman — NOT FOUND")
-        _info("Install: https://podman.io/getting-started/installation")
+        if IS_MACOS:
+            _info("Install by running: brew bundle --file Brewfile")
+        elif IS_LINUX and linux_family() == "debian":
+            _info("Install:  sudo apt install -y podman uidmap slirp4netns")
+        elif IS_LINUX and linux_family() == "rhel":
+            _info("Install:  sudo dnf install -y podman")
+        else:
+            _info("Install: https://podman.io/getting-started/installation")
         runtime_ok = False
 
-    # limactl — required on macOS (Lima VMs back the Podman VMs)
+    # limactl — required on macOS (Lima VMs back the Podman VMs); N/A on Linux
     if _check_cmd("limactl"):
         _ok(f"limactl — {_tool_version('limactl')}")
     elif IS_APPLE_SILICON:
@@ -220,98 +264,181 @@ def step_runtime() -> bool:
 
 
 # ── Step: Cloud CLIs and database clients ─────────────────────────────────────
+#
+# Each tool entry is a dataclass so hint fields are named rather than positional.
+# Adding RedHat support later = fill in `rhel_hint` / `rhel_path_note`.
 
-# (binary, brew_pkg, label, cask, tap, path_note)
-_CLOUD_TOOLS: list[tuple[str, str, str, bool, str, str]] = [
-    ("az", "azure-cli", "Azure CLI", False, "", ""),
-    ("aws", "awscli", "AWS CLI", False, "", ""),
-    (
-        "databricks",
-        "databricks/tap/databricks",
-        "Databricks CLI",
-        False,
-        "databricks/tap",
-        "",
+@dataclass
+class _Tool:
+    binary: str
+    label: str
+    # macOS Homebrew
+    brew_pkg: str = ""
+    brew_tap: str = ""
+    brew_path_note: str = ""  # keg-only PATH export
+    # Debian/Ubuntu
+    debian_hint: str = ""       # one or two lines shown when missing
+    debian_path_note: str = ""  # optional PATH export for the shell
+    # RHEL/Fedora — stub for now; fill in to add RedHat support
+    rhel_hint: str = ""
+    rhel_path_note: str = ""
+    # Manual / vendor download (all platforms)
+    manual_url: str = ""        # if set, shown as "Download: <url>" fallback
+
+
+_CLOUD_TOOLS: list[_Tool] = [
+    _Tool(
+        binary="az",
+        label="Azure CLI",
+        brew_pkg="azure-cli",
+        debian_hint="curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash",
+        rhel_hint="# see https://learn.microsoft.com/cli/azure/install-azure-cli-linux",
     ),
-    ("gcloud", "gcloud-cli", "Google Cloud SDK", True, "", ""),
+    _Tool(
+        binary="aws",
+        label="AWS CLI",
+        brew_pkg="awscli",
+        debian_hint=(
+            "curl 'https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip'"
+            " -o /tmp/awscliv2.zip && unzip /tmp/awscliv2.zip -d /tmp"
+            " && sudo /tmp/aws/install"
+        ),
+        rhel_hint="# see https://docs.aws.amazon.com/cli/latest/userguide/install-cliv2-linux.html",
+    ),
+    _Tool(
+        binary="databricks",
+        label="Databricks CLI",
+        brew_pkg="databricks/tap/databricks",
+        brew_tap="databricks/tap",
+        debian_hint="curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sudo sh",
+        rhel_hint="# see https://docs.databricks.com/dev-tools/cli/install.html",
+    ),
+    _Tool(
+        binary="gcloud",
+        label="Google Cloud SDK",
+        brew_pkg="gcloud-cli",
+        debian_hint="curl https://sdk.cloud.google.com | bash  # then restart shell",
+        rhel_hint="# see https://cloud.google.com/sdk/docs/install#rpm",
+    ),
 ]
 
-_DB_CLIENTS: list[tuple[str, str, str, bool, str, str]] = [
-    (
-        "mysql",
-        "mysql-client",
-        "MySQL client (mysql)",
-        False,
-        "",
-        "export PATH=$(brew --prefix)/opt/mysql-client/bin:$PATH",
+_DB_CLIENTS: list[_Tool] = [
+    _Tool(
+        binary="mysql",
+        label="MySQL client (mysql)",
+        brew_pkg="mysql-client",
+        brew_path_note="export PATH=$(brew --prefix)/opt/mysql-client/bin:$PATH",
+        debian_hint="sudo apt install -y mysql-client",
+        rhel_hint="sudo dnf install -y mysql",
     ),
-    (
-        "psql",
-        "libpq",
-        "PostgreSQL client (psql)",
-        False,
-        "",
-        "export PATH=$(brew --prefix)/opt/libpq/bin:$PATH",
+    _Tool(
+        binary="psql",
+        label="PostgreSQL client (psql)",
+        brew_pkg="libpq",
+        brew_path_note="export PATH=$(brew --prefix)/opt/libpq/bin:$PATH",
+        debian_hint="sudo apt install -y postgresql-client",
+        rhel_hint="sudo dnf install -y postgresql",
     ),
-    (
-        "sqlcmd",
-        "mssql-tools18",
-        "SQL Server client (sqlcmd)",
-        False,
-        "microsoft/mssql-release",
-        "",
+    _Tool(
+        binary="sqlcmd",
+        label="SQL Server client (sqlcmd)",
+        brew_pkg="mssql-tools18",
+        brew_tap="microsoft/mssql-release",
+        debian_hint="# see https://learn.microsoft.com/sql/linux/sql-server-linux-setup-tools",
+        rhel_hint="# see https://learn.microsoft.com/sql/linux/sql-server-linux-setup-tools",
     ),
-    (
-        "sqlplus",
-        "instantclient-sqlplus",
-        "Oracle SQL*Plus",
-        False,
-        "InstantClientTap/instantclient",
-        "",
+    _Tool(
+        binary="sqlplus",
+        label="Oracle SQL*Plus",
+        brew_pkg="instantclient-sqlplus",
+        brew_tap="InstantClientTap/instantclient",
+        manual_url="https://www.oracle.com/database/technologies/instant-client/linux-x86-64-downloads.html",
     ),
 ]
 
-_MANUAL_CLIENTS: list[tuple[str, str, str]] = [
-    (
-        "db2",
-        "IBM Db2 client (db2)",
-        "https://www.ibm.com/support/pages/download-ibm-data-server-client-packages",
+_MANUAL_CLIENTS: list[_Tool] = [
+    _Tool(
+        binary="db2",
+        label="IBM Db2 client (db2)",
+        manual_url="https://www.ibm.com/support/pages/download-ibm-data-server-client-packages",
     ),
 ]
+
+
+def _install_hints(tool: _Tool) -> list[str]:
+    """Return install hint lines for a missing tool on the current platform.
+
+    macOS      → brew bundle hint
+    Linux/debian → apt/curl hint (may be multi-line; split on newlines)
+    Linux/rhel   → stub message pointing to vendor docs
+    Linux/unknown → generic message
+    Falls back to manual_url for any platform when no platform hint is set.
+    """
+    hints: list[str] = []
+    if IS_MACOS:
+        hints.append("Install by running: brew bundle --file Brewfile")
+        if tool.brew_path_note:
+            hints.append("Add to ~/.zshrc (or ~/.bashrc):")
+            hints.append(f"  {tool.brew_path_note}")
+    elif IS_LINUX:
+        fam = linux_family()
+        if fam == "debian":
+            if tool.debian_hint:
+                hints.append(f"Install:  {tool.debian_hint}")
+                if tool.debian_path_note:
+                    hints.append("Add to ~/.bashrc:")
+                    hints.append(f"  {tool.debian_path_note}")
+            elif tool.manual_url:
+                hints.append(f"Download: {tool.manual_url}")
+            else:
+                hints.append("Install: see vendor documentation")
+        elif fam == "rhel":
+            if tool.rhel_hint:
+                hints.append(f"Install:  {tool.rhel_hint}")
+                if tool.rhel_path_note:
+                    hints.append("Add to ~/.bashrc:")
+                    hints.append(f"  {tool.rhel_path_note}")
+            elif tool.manual_url:
+                hints.append(f"Download: {tool.manual_url}")
+            else:
+                hints.append("Install: RedHat/Fedora — see vendor documentation")
+        else:
+            if tool.manual_url:
+                hints.append(f"Download: {tool.manual_url}")
+            else:
+                hints.append("Install: see vendor documentation for your distro")
+    # Any platform: show manual URL if there is one and no other hints were set
+    if not hints and tool.manual_url:
+        hints.append(f"Download: {tool.manual_url}")
+    return hints
 
 
 def step_tools() -> None:
     """Check cloud CLIs and database clients."""
     _step("Cloud CLIs")
-    for binary, pkg, label, cask, tap, path_note in _CLOUD_TOOLS:
-        found = _find_binary(binary, pkg)
+    for tool in _CLOUD_TOOLS:
+        found = _find_binary(tool.binary, tool.brew_pkg)
         if found:
-            _ok(f"{label} — {_tool_version(found)}")
+            _ok(f"{tool.label} — {_tool_version(found)}")
         else:
-            _warn(f"{label} — not found")
-            _info("Install by running: brew bundle --file Brewfile")
-            if path_note:
-                _info("Add to ~/.zshrc (or ~/.bashrc):")
-                _info(f"  {path_note}")
+            _warn(f"{tool.label} — not found")
+            for hint in _install_hints(tool):
+                _info(hint)
 
     _step("Database clients")
-    for binary, pkg, label, cask, tap, path_note in _DB_CLIENTS:
-        found = _find_binary(binary, pkg)
+    for tool in _DB_CLIENTS + _MANUAL_CLIENTS:
+        found = _find_binary(tool.binary, tool.brew_pkg)
         if found:
-            _ok(f"{label} — {_tool_version(found)}")
+            _ok(f"{tool.label} — {_tool_version(found)}")
         else:
-            _warn(f"{label} — not found")
-            _info("Install by running: brew bundle --file Brewfile")
-            if path_note:
-                _info("Add to ~/.zshrc (or ~/.bashrc):")
-                _info(f"  {path_note}")
-
-    for binary, label, url in _MANUAL_CLIENTS:
-        if shutil.which(binary):
-            _ok(f"{label} — {_tool_version(binary)}")
-        else:
-            _warn(f"{label} — not available via brew")
-            _info(f"Download: {url}")
+            if IS_MACOS and not tool.brew_pkg and tool.manual_url:
+                _warn(f"{tool.label} — not available via brew")
+            elif IS_LINUX and not tool.debian_hint and not tool.rhel_hint and tool.manual_url:
+                _warn(f"{tool.label} — not available via apt")
+            else:
+                _warn(f"{tool.label} — not found")
+            for hint in _install_hints(tool):
+                _info(hint)
 
 
 # ── Step: Cloud auth checks ───────────────────────────────────────────────────
@@ -352,7 +479,7 @@ _AUTH_CHECKS: list[tuple[str, list[str], str, str, str]] = [
 def step_auth() -> None:
     """Check cloud CLI authentication status."""
     _step("Cloud CLI authentication")
-    for binary, cmd, field, login_cmd, label in _AUTH_CHECKS:
+    for binary, cmd, json_field, login_cmd, label in _AUTH_CHECKS:
         if not shutil.which(binary):
             _warn(f"{label} — {binary} not installed")
             continue
@@ -376,10 +503,10 @@ def step_auth() -> None:
                     continue
                 _ok(f"{label} — authenticated")
                 continue
-            if field:
+            if json_field:
                 try:
                     data = json.loads(out)
-                    detail = data.get(field, out) if isinstance(data, dict) else out
+                    detail = data.get(json_field, out) if isinstance(data, dict) else out
                 except Exception:
                     detail = out
             else:
@@ -447,7 +574,9 @@ def run_setup(show_verification_commands: bool = True) -> None:
     elif IS_MACOS:
         print("  Platform: macOS Intel (x86_64)")
     elif IS_LINUX:
-        print(f"  Platform: Linux {platform.machine()}")
+        fam = linux_family()
+        fam_label = {"debian": "Debian/Ubuntu", "rhel": "RHEL/Fedora"}.get(fam, "Linux")
+        print(f"  Platform: Linux {platform.machine()} ({fam_label})")
     _maybe_brew_bundle()
     step_runtime()
     step_tools()
