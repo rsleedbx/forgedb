@@ -12,13 +12,14 @@ Multi-cloud, multi-engine database provisioning for LakeFlow Connect.
 
 ```bash
 pip install \
-  --index-url https://test.pypi.org/simple/ \
-  --extra-index-url https://pypi.org/simple/ \
+  --extra-index-url https://test.pypi.org/simple/ \
   forgedb==0.2.0
 ```
 
-`--extra-index-url` is required because TestPyPI does not host most of forgedb's
-dependencies (`oracledb`, `boto3`, etc.); those resolve from production PyPI.
+PyPI is the primary index (default). `--extra-index-url` adds TestPyPI so pip can
+find `forgedb` there while resolving all other dependencies from PyPI. Do **not**
+swap the order (making TestPyPI the `--index-url`) — TestPyPI contains fake/test
+versions of common packages that would shadow the real ones.
 
 ### From PyPI (once promoted)
 
