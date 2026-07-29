@@ -1,0 +1,133 @@
+---
+- name: Install Podman and enable the API socket
+  hosts: all
+  # gather_facts is deferred: a freshly-created cloud VM may not have sshd up
+  # yet, and the implicit pre-task fact gather would connect (and fail
+  # UNREACHABLE) before wait_for_connection runs. Wait first, then gather.
+  gather_facts: false
+  become: true
+  vars:
+    rootful: true
+    uid: 1000
+    skip_install: false
+
+  tasks:
+    - name: Wait for SSH connectivity
+      ansible.builtin.wait_for_connection:
+        delay: 5
+        sleep: 5
+        timeout: 300
+
+    - name: Gather facts (after SSH is reachable)
+      ansible.builtin.setup:
+
+    - name: Install Podman (Debian/Ubuntu)
+      when:
+        - not (skip_install | bool)
+        - ansible_facts['os_family'] == "Debian"
+      block:
+        - name: Standard apt install (Ubuntu >= 24.04 ships Podman 4.x)
+          ansible.builtin.apt:
+            name: [podman, uidmap, slirp4netns, fuse-overlayfs]
+            update_cache: true
+            state: present
+          when: ansible_facts['distribution_version'] is version('24.04', '>=')
+
+        - name: Kubic PPA path (Ubuntu < 24.04 ships Podman 3.4, too old)
+          when: ansible_facts['distribution_version'] is version('24.04', '<')
+          block:
+            - name: Ensure keyrings dir
+              ansible.builtin.file:
+                path: /etc/apt/keyrings
+                state: directory
+                mode: "0755"
+            - name: Add libcontainers release key
+              ansible.builtin.get_url:
+                url: "https://download.opensuse.org/repositories/devel:/kubic:/libcontainers:/stable/xUbuntu_{{ ansible_facts['distribution_version'] }}/Release.key"
+                dest: /etc/apt/keyrings/libcontainers.asc
+                mode: "0644"
+            - name: Add libcontainers repo
+              ansible.builtin.apt_repository:
+                repo: "deb [signed-by=/etc/apt/keyrings/libcontainers.asc] https://download.opensuse.org/repositories/devel:/kubic:/libcontainers:/stable/xUbuntu_{{ ansible_facts['distribution_version'] }}/ /"
+                filename: libcontainers
+                state: present
+            - name: Install Podman from kubic
+              ansible.builtin.apt:
+                name: [podman, uidmap, slirp4netns, fuse-overlayfs]
+                update_cache: true
+                state: present
+
+    - name: Install Podman (RHEL family)
+      when:
+        - not (skip_install | bool)
+        - ansible_facts['os_family'] == "RedHat"
+      ansible.builtin.dnf:
+        name: podman
+        state: present
+
+    - name: Configure rootful Podman socket
+      when: rootful | bool
+      block:
+        - name: Ensure podman group
+          ansible.builtin.group:
+            name: podman
+            state: present
+        - name: Add SSH user to podman group
+          ansible.builtin.user:
+            name: "{{ ansible_user }}"
+            groups: podman
+            append: true
+        - name: Socket override dir
+          ansible.builtin.file:
+            path: /etc/systemd/system/podman.socket.d
+            state: directory
+            mode: "0755"
+        - name: Socket group override
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/podman.socket.d/override.conf
+            content: |
+              [Socket]
+              SocketGroup=podman
+              SocketMode=0660
+            mode: "0644"
+        - name: tmpfiles rule for /run/podman
+          ansible.builtin.copy:
+            dest: /etc/tmpfiles.d/podman-rootful.conf
+            content: "d /run/podman 0750 root podman - -\n"
+            mode: "0644"
+        - name: Reload systemd
+          ansible.builtin.systemd:
+            daemon_reload: true
+        - name: Reset connection so podman group membership applies
+          ansible.builtin.meta: reset_connection
+        - name: Enable and (re)start podman.socket
+          ansible.builtin.systemd:
+            name: podman.socket
+            enabled: true
+            state: restarted
+        - name: Wait for rootful socket
+          ansible.builtin.wait_for:
+            path: /run/podman/podman.sock
+            timeout: 30
+
+    - name: Configure rootless Podman socket
+      when: not (rootful | bool)
+      block:
+        - name: Enable linger for the SSH user
+          ansible.builtin.command: "loginctl enable-linger {{ ansible_user }}"
+          changed_when: false
+        - name: Enable user podman.socket
+          ansible.builtin.systemd:
+            name: podman.socket
+            scope: user
+            enabled: true
+            state: started
+
+    - name: Read Podman version
+      ansible.builtin.command: podman --version
+      register: podman_version
+      changed_when: false
+
+    - name: Show Podman version
+      ansible.builtin.debug:
+        msg: "{{ podman_version.stdout }}"

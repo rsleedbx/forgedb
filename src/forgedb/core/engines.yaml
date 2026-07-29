@@ -1,0 +1,679 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# forgedb engine image registry
+#
+# Version/image SSOT for container + managed deployment slugs. Connectivity,
+# identity keys, and provider routing: docs/architecture-ssot.md
+#
+# Edit this file to pin image versions, add new versions, or update registry
+# tags. No Python code changes are needed — versions.py reloads this file on
+# import.
+#
+# User override: create $FORGEDB_HOME/engines.yaml (default
+# ~/.forgedb2/engines.yaml) with only the keys you want to change. It is
+# deep-merged on top of this file (your values win).
+#
+# Structure per engine
+# ─────────────────────
+# default_source:
+#   Source name used when a caller omits --source for container deployments.
+#   Must match one of the names listed under sources. Only needed when an
+#   engine has more than one source (today: oracle only).
+#
+# aliases:
+#   Two sub-blocks: container and managed.
+#
+#   container:
+#     Keyed by source name, then by deployment slug:
+#       linux_arm64               Native ARM64 (Lima VZ VM native, Graviton, GCP T2A, …)
+#       linux_amd64               Real x86_64 host (Linux native, remote amd64 VM)
+#       linux_amd64_rosetta_lima  amd64 via Rosetta on the Lima VZ VM (macOS Apple Silicon,
+#                                 arm64_native: false engines only)
+#       linux_amd64_qemu_lima     Full x86_64 QEMU emulation in Lima QEMU VM (explicit
+#                                 --target lima-qemu-podman; available but not the default)
+#     Each cell: {lts: "<ver>", latest: "<ver>"}
+#     Omit a cell entirely if that source cannot run on that deployment tier.
+#     The resolver raises a clear error for missing cells — no silent fallback.
+#
+#   managed:
+#     Keyed by managed-cloud product slug:
+#       aws_rds              AWS RDS
+#       aws_aurora           AWS Aurora (MySQL / Postgres compat)
+#       gcp_cloud_sql        GCP Cloud SQL
+#       azure_flex           Azure Flexible Server (MySQL / Postgres)
+#       azure_sql            Azure SQL Database (PaaS)
+#       azure_sql_mi         Azure SQL Managed Instance
+#       databricks_lakebase  Databricks Lakebase
+#     Each cell: {lts: "<ver>", latest: "<ver>"}
+#     Optional per-cell key:
+#       ready_timeout: seconds to wait for the managed instance to reach its
+#                      ready/RUNNABLE state during provisioning.  Read by
+#                      versions.get_cloud_ready_timeout(); providers fall back
+#                      to a default when omitted.  Tune from testing — no code
+#                      change needed.  (Managed clouds have no deployment slugs,
+#                      so this is a scalar, unlike container ready_timeout.)
+#
+# sources:
+#   Ordered list of image registries.
+#   name:           Short identifier (dockerhub / mcr / oci / gvenzl / icr).
+#   lts / latest:   Alias targets within this source (used by get_image/get_source).
+#   requires_login: true if the registry needs a prior docker/podman login.
+#   images:         version key → object with ref plus optional image metadata.
+#                   ref is the full container image reference.
+#                   ready_timeout is deployment slug → seconds.
+#                   credential_policy holds image-specific username/password limits.
+#
+# specs:
+#   Platform and cloud metadata per version key (rarely changed).
+#   arm_value:        Azure ARM API version string. Defaults to the version key.
+#   apt_package:      Ubuntu package name. "" = not apt-installable.
+#   apt_repo:         true = non-default APT repo required before install.
+#   arm64_native:     true (default) = multi-arch image with ARM64 build.
+#                     false = x86_64-only; on macOS routes to linux_amd64_rosetta_lima
+#                     (Lima VZ VM + Rosetta) rather than linux_arm64.
+#   macos_backend:    Deprecated field; no longer consulted for routing. Retained for
+#                     backward compatibility with old conn blobs. All engines use the Lima
+#                     VZ backend by default; use --target lima-qemu-podman for QEMU.
+#   rds_value:        AWS RDS EngineVersion string. "" = not on RDS.
+#   gcp_value:        GCP Cloud SQL databaseVersion string. "" = not on Cloud SQL.
+#   pdb_name:         Oracle PDB name (Oracle only). "" for all other engines.
+#
+# boot_cycle_settle_s:
+#   Seconds to wait after podman start in the start→stop→start boot-cycle test.
+#   Engines that re-run slow init scripts on restart need longer windows.
+#   Default: 90. Used by tests/local/test_image_boot_cycle.py.
+#
+# local_min_ram_gb:
+#   Minimum --memory cap (GiB) to apply when running this engine in a local
+#   container. resolve_sku(deployment="linux_*", …) raises spec.ram_gb to this
+#   floor so that the "free"/"lowest" t-shirt size (1 GiB) does not OOM-kill
+#   engines that need more headroom for init (e.g. Oracle 7zzs decompression,
+#   DB2 db2start). Default: 1. Managed cloud SKUs are not affected.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Registry catalogue ────────────────────────────────────────────────────────
+# Single source of truth for every registry forgedb pulls images from.
+# requires_login: true  = podman login <host> must succeed before any pull.
+#                         Test suite skips the source when no stored credential
+#                         is found in ~/.config/containers/auth.json.
+# requires_login: false = images are publicly accessible; no login needed.
+#
+# Verified 2026-05-14:
+#   oci  — Oracle Enterprise images require accepting the Oracle license agreement
+#          and running `podman login container-registry.oracle.com`.  Unauthenticated
+#          pulls return HTTP 401.
+#   All other sources below serve public images without credentials.
+registries:
+  dockerhub:
+    host: docker.io
+    requires_login: false
+  mcr:
+    host: mcr.microsoft.com
+    requires_login: false
+  gvenzl:
+    host: docker.io
+    requires_login: false
+  oci:
+    host: container-registry.oracle.com
+    requires_login: true
+  icr:
+    host: icr.io
+    requires_login: false   # db2_community and informix developer images are public
+
+
+engines:
+
+  mysql:
+    default_source: dockerhub
+    aliases:
+      container:
+        dockerhub:
+          linux_arm64:         {lts: "8.0", latest: "8.4"}
+          linux_amd64:         {lts: "8.0", latest: "8.4"}
+          linux_amd64_qemu_lima:    {lts: "8.0", latest: "8.4"}
+      managed:
+        aws_rds:       {lts: "8.0", latest: "8.4"}
+        aws_aurora:    {lts: "8.0", latest: "8.0"}
+        # ready_timeout: seconds to reach RUNNABLE.  Cloud SQL MySQL creates can
+        # exceed 10 min on a cold project; 1800 s (30 min) is a safe ceiling
+        # (the provider returns as soon as the instance is RUNNABLE).
+        gcp_cloud_sql: {lts: "8.0", latest: "8.4", ready_timeout: 1800}
+        azure_flex:    {lts: "8.0", latest: "8.0"}
+    sources:
+      - name: dockerhub
+        lts: "8.0"
+        latest: "8.4"
+        images:
+          "8.0":
+            ref: docker.io/library/mysql:8.0
+            # Fresh init: ~7s arm64, ~16s amd64 (full data-dir init + grant scripts).
+            # Timeout = 10× fresh amd64 max, rounded to 30 s. Source: history.db + 2026-06 remote run.
+            ready_timeout:
+              linux_arm64: 90
+              linux_amd64: 180
+          "8.4":
+            ref: docker.io/library/mysql:8.4
+            ready_timeout:
+              linux_arm64: 90
+              linux_amd64: 180
+    specs:
+      "8.0":
+        arm_value: "8.0.21"
+        apt_package: mysql-server
+        rds_value: "8.0"
+        gcp_value: MYSQL_8_0
+      "8.4":
+        arm_value: "8.4"
+        apt_package: mysql-server
+        apt_repo: true
+        rds_value: "8.4"
+        gcp_value: MYSQL_8_4
+
+  postgres:
+    default_source: dockerhub
+    aliases:
+      container:
+        dockerhub:
+          linux_arm64:         {lts: "16", latest: "17"}
+          linux_amd64:         {lts: "16", latest: "17"}
+          linux_amd64_qemu_lima:    {lts: "16", latest: "17"}
+      managed:
+        aws_rds:              {lts: "16", latest: "17"}
+        aws_aurora:           {lts: "16", latest: "17"}
+        gcp_cloud_sql:        {lts: "16", latest: "17", ready_timeout: 1800}
+        azure_flex:           {lts: "16", latest: "17"}
+        databricks_lakebase:  {lts: "16", latest: "17"}
+    sources:
+      - name: dockerhub
+        lts: "16"
+        latest: "17"
+        images:
+          # Fresh init includes apt-get install postgresql-N-pgaudit inside the
+          # entrypoint.  On a cold apt cache this takes 60-120 s before postgres
+          # even starts.  300 s gives a 2-3× cold-cache margin.
+          # Source: history.db (snapshot ≈ 5 s) + 2026-06 remote run (6 s cached).
+          "14":
+            ref: docker.io/library/postgres:14
+            ready_timeout: {linux_arm64: 300, linux_amd64: 300}
+          "15":
+            ref: docker.io/library/postgres:15
+            ready_timeout: {linux_arm64: 300, linux_amd64: 300}
+          "16":
+            ref: docker.io/library/postgres:16
+            ready_timeout: {linux_arm64: 300, linux_amd64: 300}
+          "17":
+            ref: docker.io/library/postgres:17
+            ready_timeout: {linux_arm64: 300, linux_amd64: 300}
+    specs:
+      "14":
+        apt_package: postgresql-14
+        apt_repo: true
+        rds_value: "14"
+        gcp_value: POSTGRES_14
+      "15":
+        apt_package: postgresql-15
+        apt_repo: true
+        rds_value: "15"
+        gcp_value: POSTGRES_15
+      "16":
+        apt_package: postgresql-16
+        apt_repo: true
+        rds_value: "16"
+        gcp_value: POSTGRES_16
+      "17":
+        apt_package: postgresql-17
+        apt_repo: true
+        rds_value: "17"
+        gcp_value: POSTGRES_17
+
+  sqlserver:
+    # arm_value is always "12.0" for Azure PaaS regardless of engine version
+    # (Azure SQL Flexible Server API platform constraint).
+    default_source: mcr
+    aliases:
+      container:
+        mcr:
+          # No arm64 manifest — x86_64 only (arm64_native: false in specs).
+          linux_amd64:              {lts: "2022", latest: "2025"}
+          # macOS Lima VZ VM + Rosetta: all versions work. 2025 requires Lima kernel ≥6.17
+          # (Fedora CoreOS / Podman Machine kernel 6.12 crashes with AVX signal-frame bug).
+          # Create: limactl start --name forgedb-lima-rosetta2-podman --arch aarch64 --vm-type vz --rosetta template:podman-rootful
+          linux_amd64_rosetta_lima: {lts: "2022", latest: "2025",  "2019": "2019", "2017": "2017" }
+          linux_amd64_qemu_lima:         {lts: "2022", latest: "2025"}
+          # 2017/2019 available via --version 2017 / --version 2019 (no alias shorthand)
+      managed:
+        aws_rds:       {lts: "2022", latest: "2022"}
+        gcp_cloud_sql: {lts: "2022", latest: "2022", ready_timeout: 1800}
+        azure_sql:     {lts: "2022", latest: "2022"}
+        azure_sql_mi:  {lts: "2022", latest: "2022"}
+    boot_cycle_settle_s: 120
+    local_min_ram_gb: 4
+    sources:
+      - name: mcr
+        lts: "2022"
+        latest: "2025"
+        images:
+          # Fresh init: ~4 s on native amd64, ~30 s on Rosetta (history.db, 5 runs each).
+          # Timeout = 10× max per deployment. Source: history.db + 2026-06 remote run.
+          "2017":
+            ref: mcr.microsoft.com/mssql/server:2017-latest
+            ready_timeout: {linux_amd64_rosetta_lima: 300, linux_amd64: 90}
+          "2019":
+            ref: mcr.microsoft.com/mssql/server:2019-latest
+            ready_timeout: {linux_amd64_rosetta_lima: 300, linux_amd64: 90}
+          "2022":
+            ref: mcr.microsoft.com/mssql/server:2022-latest
+            ready_timeout: {linux_amd64_rosetta_lima: 300, linux_amd64: 90}
+          "2025":
+            ref: mcr.microsoft.com/mssql/server:2025-CU7-ubuntu-24.04
+            ready_timeout: {linux_amd64_rosetta_lima: 300, linux_amd64: 90}
+    specs:
+      "2017":
+        arm_value: "12.0"
+        apt_package: mssql-server-2017
+        apt_repo: true
+        arm64_native: false
+        rds_value: "14.00"
+        # Cloud SQL dropped 2017 support; container-only in practice.
+      "2019":
+        arm_value: "12.0"
+        apt_package: mssql-server-2019
+        apt_repo: true
+        arm64_native: false
+        rds_value: "15.00"
+        gcp_value: SQLSERVER_2019_STANDARD
+      "2022":
+        arm_value: "12.0"
+        apt_package: mssql-server-2022
+        apt_repo: true
+        arm64_native: false
+        rds_value: "16.00"
+        gcp_value: SQLSERVER_2022_STANDARD
+      "2025":
+        arm_value: "12.0"
+        apt_package: mssql-server-2025
+        apt_repo: true
+        arm64_native: false
+        # Container stability notes (historical):
+        test_notes:
+          - container: linux_amd64_rosetta_lima
+            runtime: lima_vz
+            status: stable
+            tested: "2026-06-10"
+            image: "2025-CU5-ubuntu-22.04"
+            symptom: >
+              SQL Server 2025 CU5 starts and accepts connections on Lima VZ (Ubuntu
+              kernel ≥6.17 + Podman rootful). The AVX signal-frame bug present on
+              Podman Machine (Fedora CoreOS kernel 6.12) does not affect Lima VZ.
+          - container: linux_amd64
+            runtime: native_podman
+            status: stable
+            tested: "2026-07-17"
+            image: "2025-CU7-ubuntu-24.04"
+            symptom: >
+              XTP (In-Memory OLTP) instability observed with CU5 (bug 5157138).
+              Resolved with CU7-ubuntu-24.04 (build 17.0.4065.4, 2026-07-16).
+              XTP confirmed working on native amd64 Podman with CU7.
+
+  oracle:
+    # OCI source image arch notes:
+    #   12.2    Enterprise (12.2.0.1):  amd64-only. EOL. Layer extracts to /tmp (~5 GB);
+    #           requires >80 GB VM disk when combined with other Oracle versions — omit from
+    #           create-all.sh unless the VM has dedicated large storage.
+    #   19c     Enterprise (19.19.0.0): ARM64-only — confirmed: --platform amd64 still pulls arm64.
+    #   19c-amd64 Enterprise (19.3.0.0): amd64-only — confirmed.
+    #   21c-ee  Enterprise (21.3.0.0):  amd64-only.
+    #   21c     XE (21.3.0-xe):         amd64-only.
+    #   23c     Enterprise (23.26.1.0): amd64-only.
+    #   23ai    Free (free:latest):      arch not yet verified.
+    #
+    # gvenzl is the default source: no OCI registry login required, arm64 native
+    # for 23ai, suitable for most local development. Use --source oci to pull the
+    # official Oracle images (requires `podman login container-registry.oracle.com`).
+    local_min_ram_gb: 4
+    default_source: gvenzl
+    aliases:
+      container:
+        oci:
+          linux_arm64:              {lts: "19c",       latest: "23ai"}
+          linux_amd64:              {lts: "19c-amd64", latest: "23ai"}
+          # Oracle 21c XE is amd64-only (arm64_native: false in specs); macOS routes here.
+          linux_amd64_rosetta_lima: {lts: "19c",       latest: "23ai", "21c": "21c"}
+          linux_amd64_qemu_lima:    {lts: "19c-amd64", latest: "23ai"}
+        gvenzl:
+          linux_arm64:              {lts: "23ai", latest: "23ai"}
+          linux_amd64:              {lts: "21c",  latest: "23ai"}
+          # gvenzl 21c XE is amd64-only; macOS Lima VZ runs it under Rosetta.
+          linux_amd64_rosetta_lima: {lts: "21c",  latest: "23ai"}
+          linux_amd64_qemu_lima:    {lts: "21c",  latest: "23ai"}
+      managed:
+        aws_rds: {lts: "19c", latest: "21c"}
+    boot_cycle_settle_s: 300
+    sources:
+      - name: oci
+        requires_login: true
+        lts: "19c"
+        latest: "23ai"
+        images:
+          # All Oracle Enterprise images use IDENTIFIED BY "..." (quoted-identifier
+          # syntax) for ALL users — init (DBCA) and LFC users in configure.
+          # Quoted-identifier limit is 127 bytes (ORA-00972 at 128).
+          "12.2":
+            ref: container-registry.oracle.com/database/enterprise:12.2.0.1
+            # Enterprise: first-run DB creation needs up to 60 min on burstable VMs.
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+            ready_timeout:
+              linux_amd64: 3600
+          "19c":
+            ref: container-registry.oracle.com/database/enterprise:19.19.0.0
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+            ready_timeout:
+              linux_arm64: 1200
+          "19c-amd64":
+            ref: container-registry.oracle.com/database/enterprise:19.3.0.0
+            db_reported_version: "19.0.0.0.0"
+            # Confirmed DBT-06206 on enterprise:19.3.0.0 (amd64 remote VM, 2026-05).
+            # Enterprise editions create CDB+PDB from scratch on first boot (not a
+            # pre-built compressed tarball like gvenzl/XE).  On a burstable B4ms VM
+            # this takes 40-60 min; 3600 s gives comfortable headroom.
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+            ready_timeout:
+              linux_amd64: 3600
+          "21c-ee":
+            ref: container-registry.oracle.com/database/enterprise:21.3.0.0
+            # Enterprise 21c — ORCLCDB/ORCLPDB1 topology (not XE — see gvenzl 21c).
+            # First-run database creation: allow 60 min (same as 19c-amd64).
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+            ready_timeout:
+              linux_amd64: 3600
+          "21c":
+            ref: container-registry.oracle.com/database/express:21.3.0-xe
+            # XE edition — XE/XEPDB1 topology (see specs).
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+          "23c":
+            ref: container-registry.oracle.com/database/enterprise:23.26.1.0
+            # Enterprise 23c — ORCLCDB/ORCLPDB1 topology.
+            # 23.26.1.0 is the build that fixes ORA-3136 clock-drift (same fix
+            # backported to gvenzl oracle-free:latest for the Free edition).
+            # First-run database creation: allow 60 min (same as 19c-amd64).
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+            ready_timeout:
+              linux_amd64: 3600
+          "23ai":
+            ref: container-registry.oracle.com/database/free:latest
+            # Free edition — FREE/FREEPDB1 topology (see specs).
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+            ready_timeout:
+              linux_amd64: 1200
+      - name: gvenzl
+        lts: "23ai"
+        latest: "23ai"
+        images:
+          "21c":
+            ref: docker.io/gvenzl/oracle-xe:21
+            # gvenzl startup resets SYS/SYSTEM via `ALTER USER ... IDENTIFIED BY "..."`.
+            # Oracle treats the double-quoted password as a quoted identifier; the limit
+            # is 127 bytes (ORA-00972 at 128).  Applies to ALL users — init and LFC.
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+            ready_timeout:
+              linux_amd64: 1200
+              linux_amd64_qemu_lima: 1800
+          "23ai":
+            ref: docker.io/gvenzl/oracle-free:latest
+            credential_policy:
+              init_password_max_len: 30
+              user_password_max_len: 30
+            ready_timeout:
+              linux_arm64: 1200
+              linux_amd64_rosetta_lima: 1200
+              linux_amd64_qemu_lima: 1800
+    specs:
+      "12.2":
+        pdb_name: ORCLPDB1
+        cdb_name: ORCLCDB
+      "19c":
+        rds_value: "19.0.0.0"
+        pdb_name: ORCLPDB1   # ORCLPDB1 registers under the ORCLCDB root service
+        cdb_name: ORCLCDB
+      "19c-amd64":            # amd64 Enterprise enterprise:19.3.0.0 — DBT-06206 confirmed
+        pdb_name: ORCLPDB1
+        cdb_name: ORCLCDB
+      "21c-ee":               # Enterprise 21c — full edition, not XE
+        pdb_name: ORCLPDB1
+        cdb_name: ORCLCDB
+      "21c":
+        arm64_native: false
+        rds_value: "21.0.0.0"
+        pdb_name: XEPDB1     # XE uses the database name as both the SID and CDB service
+        cdb_name: XE
+      "23c":                  # Enterprise 23ai — ORCLCDB topology (not Free edition)
+        pdb_name: ORCLPDB1
+        cdb_name: ORCLCDB
+      "23ai":
+        pdb_name: FREEPDB1   # Free Edition CDB root service is FREE
+        cdb_name: FREE
+
+  db2:
+    # DB2 is x86_64 only (arm64_native: false). On macOS Apple Silicon, containers
+    # run under Rosetta 2 in the Lima VZ VM (linux_amd64_rosetta_lima).
+    # Historical note: DB2 was previously routed to QEMU due to Rosetta instability
+    # in the Podman Machine (Fedora CoreOS kernel). The Lima VZ VM uses a newer kernel
+    # and does not exhibit those IPC emulation bugs.
+    # Run tests/local/test_image_boot_cycle.py --db db2 before bumping either pin.
+    default_source: icr
+    aliases:
+      container:
+        icr:
+          linux_amd64:               {lts: "11.5", latest: "12.1"}
+          linux_amd64_rosetta_lima:  {lts: "11.5", latest: "11.5"}
+          linux_amd64_qemu_lima:          {lts: "11.5", latest: "12.1"}
+          # linux_arm64: no DB2 ARM64 image exists — omit cell entirely
+      managed:
+        aws_rds: {lts: "11.5", latest: "12.1"}
+    boot_cycle_settle_s: 300
+    local_min_ram_gb: 4
+    sources:
+      - name: icr
+        lts: "11.5"
+        latest: "11.5"
+        images:
+          # Bump this tag only after the boot-cycle test passes on the new version.
+          "11.5":
+            ref: icr.io/db2_community/db2:11.5.9.0
+            ready_timeout:
+              linux_amd64: 900
+              linux_amd64_rosetta_lima: 1800
+              linux_amd64_qemu_lima: 1800
+            credential_policy:
+              username_max_len: 30
+              users:
+                lfc_user:
+                  db_username: lfc_user
+                  route: primary
+                lfc_user_public:
+                  db_username: lfcpublic
+                  route: public
+                lfc_user_png:
+                  db_username: lfc_png
+                  route: png
+          "12.1":
+            ref: icr.io/db2_community/db2:12.1.4.0
+            ready_timeout:
+              linux_amd64: 900
+              linux_amd64_qemu_lima: 1800
+            credential_policy:
+              username_max_len: 30
+              users:
+                lfc_user:
+                  db_username: lfc_user
+                  route: primary
+                lfc_user_public:
+                  db_username: lfcpublic
+                  route: public
+                lfc_user_png:
+                  db_username: lfc_png
+                  route: png
+    specs:
+      "11.5":
+        arm64_native: false
+        test_notes:
+          - container: linux_amd64_rosetta_lima
+            status: untested
+            note: >
+              DB2 11.5 was previously routed to QEMU due to IPC emulation instability
+              on Podman Machine (Fedora CoreOS kernel). The Lima VZ VM uses a newer
+              kernel (≥6.17) which may not exhibit those bugs. Verify with
+              tests/local/test_image_boot_cycle.py --db db2 before relying on this path.
+      "12.1":
+        arm64_native: false
+
+  mariadb:
+    default_source: dockerhub
+    aliases:
+      container:
+        dockerhub:
+          linux_arm64:         {lts: "11.4", latest: "11.6"}
+          linux_amd64:         {lts: "11.4", latest: "11.6"}
+          linux_amd64_qemu_lima:    {lts: "11.4", latest: "11.6"}
+    sources:
+      - name: dockerhub
+        lts: "11.4"
+        latest: "11.6"
+        images:
+          # Fresh init: ~4 s on amd64, ~22 s observed max on arm64 (history.db, 5 runs).
+          # Timeout = 10× max. Source: history.db + 2026-06 remote run.
+          "11.4":
+            ref: docker.io/library/mariadb:11.4
+            ready_timeout: {linux_arm64: 240, linux_amd64: 90}
+          "11.6":
+            ref: docker.io/library/mariadb:11.6
+            ready_timeout: {linux_arm64: 240, linux_amd64: 90}
+    specs:
+      "11.4":
+        apt_package: mariadb-server
+      "11.6":
+        apt_package: mariadb-server
+
+  mongodb:
+    # CDC via change streams / oplog; requires replica set mode (--replSet rs0).
+    default_source: dockerhub
+    aliases:
+      container:
+        dockerhub:
+          linux_arm64:         {lts: "7", latest: "8"}
+          linux_amd64:         {lts: "7", latest: "8"}
+          linux_amd64_qemu_lima:    {lts: "7", latest: "8"}
+    local_min_ram_gb: 2
+    sources:
+      - name: dockerhub
+        lts: "7"
+        latest: "8"
+        images:
+          # Fresh init includes replica-set election after rs.initiate().
+          # Max observed: ~31 s arm64, ~12 s amd64 remote (history.db + 2026-06 run).
+          # Timeout = 10× max per deployment.
+          "7":
+            ref: docker.io/library/mongo:7
+            ready_timeout: {linux_arm64: 330, linux_amd64: 120}
+          "8":
+            ref: docker.io/library/mongo:8
+            ready_timeout: {linux_arm64: 330, linux_amd64: 120}
+    specs:
+      "7": {}
+      "8": {}
+
+  informix:
+    # x86_64 only (arm64_native: false); PAM/OS auth: LFC users created as OS users in the container.
+    default_source: icr
+    aliases:
+      container:
+        icr:
+          linux_amd64:              {lts: "14.10", latest: "14.10"}
+          linux_amd64_rosetta_lima: {lts: "14.10", latest: "14.10"}
+          linux_amd64_qemu_lima:    {lts: "14.10", latest: "14.10"}
+          # linux_arm64: no Informix ARM64 image — omit cell entirely
+    boot_cycle_settle_s: 300
+    local_min_ram_gb: 2
+    sources:
+      - name: icr
+        lts: "14.10"
+        latest: "14.10"
+        images:
+          # Fresh init: ~65 s observed max on Rosetta (history.db, 3 runs).
+          # Timeout = ~3× max to allow for slower hardware.  Source: history.db.
+          "14.10":
+            ref: icr.io/informix/informix-developer-database:latest
+            ready_timeout:
+              linux_amd64: 210
+              linux_amd64_rosetta_lima: 210
+    specs:
+      "14.10":
+        arm64_native: false
+
+  spark:
+    # OSS Apache Spark + Delta Lake via deltaio/delta-docker.
+    # Thrift Server (HiveServer2) on port 10000.
+    # lts = latest stable image tag; the image ships with Spark 4.1.1 + Delta 4.0.1.
+    # JVM requires significant RAM; override local_min_ram_gb if limits are hit.
+    default_source: dockerhub
+    local_min_ram_gb: 4
+    aliases:
+      container:
+        dockerhub:
+          linux_arm64:         {lts: "latest", latest: "latest"}
+          linux_amd64:         {lts: "latest", latest: "latest"}
+          linux_amd64_qemu_lima:    {lts: "latest", latest: "latest"}
+    sources:
+      - name: dockerhub
+        lts: "latest"
+        latest: "latest"
+        images:
+          # ready_timeout covers wget JAR downloads (~200 MB) + JVM + HiveServer2 startup.
+          # Fresh VM: 8-10 min. Log stream may time out (wget is silent); progress_interval
+          # prints elapsed/remaining every 60 s so the terminal does not appear frozen.
+          "latest": {ref: docker.io/deltaio/delta-docker:latest,
+                     ready_timeout: {linux_amd64: 1800, linux_arm64: 1800,
+                                     linux_amd64_qemu_lima: 1800}}
+    specs:
+      "latest": {}
+
+  spark_uc:
+    # OSS Spark + OSS Unity Catalog sidecar.
+    # Two containers share a Docker network (no Compose required):
+    #   spark image (deltaio/delta-docker) runs the Thrift Server on port 10000 (host 10050).
+    #   uc_sidecar_image runs the UC REST API on port 8080 (host 8085).
+    # Port 10050 avoids Qualys Cloud Agent (agentid-service) which owns 10001 on macOS.
+    default_source: dockerhub
+    local_min_ram_gb: 6
+    uc_sidecar_image: docker.io/unitycatalog/unitycatalog:latest
+    aliases:
+      container:
+        dockerhub:
+          linux_arm64:         {lts: "latest", latest: "latest"}
+          linux_amd64:         {lts: "latest", latest: "latest"}
+          linux_amd64_qemu_lima:    {lts: "latest", latest: "latest"}
+    sources:
+      - name: dockerhub
+        lts: "latest"
+        latest: "latest"
+        images:
+          "latest": {ref: docker.io/deltaio/delta-docker:latest,
+                     ready_timeout: {linux_amd64: 1800, linux_arm64: 1800,
+                                     linux_amd64_qemu_lima: 1800}}
+    specs:
+      "latest": {}

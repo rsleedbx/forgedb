@@ -1,0 +1,88 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forgedb"
+version = "0.2.0"
+description = "Multi-cloud, multi-engine database provisioning for LakeFlow Connect (clean-room rewrite)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # --- DB drivers ---
+    "ibm-db",
+    "informix-driver",
+    "mssql-python",
+    "oracledb",
+    "psycopg2-binary",
+    "pymongo",
+    "pymysql",
+    # --- cloud SDKs ---
+    "azure-identity",
+    "boto3",
+    "databricks-sdk",
+    "google-auth",
+    # --- forgedb runtime ---
+    "ansible-core",
+    "docker>=7.0.0",
+    "fastapi",
+    "httpx",
+    "mcp",
+    "pandas>=2.0",
+    "pydantic",
+    "pydantic-settings",
+    "pyyaml",
+    "testcontainers[core]",
+    "typer",
+    "uvicorn[standard]",
+]
+
+[project.optional-dependencies]
+test     = ["pytest>=9", "pyright>=1.1", "sqlalchemy>=2.0"]
+spark    = ["pyhive>=0.7.0", "thrift>=0.16.0", "thrift_sasl>=0.4.3"]
+keyring  = ["keyring>=24.0.0"]  # OS-native password storage (macOS Keychain etc.)
+build    = [
+    "build>=1.2",    # PEP 517 frontend: python -m build
+    "twine>=5.0",    # upload to (Test)PyPI
+]
+dev      = [
+    "sqlit-tui",      # optional TUI SQL client (forgedb connect --sqlit)
+    "keyring>=24.0.0",
+]
+all      = [
+    "forgedb[test]",
+    "forgedb[spark]",
+    "forgedb[keyring]",
+    "forgedb[build]",
+    "forgedb[dev]",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "src/forgedb/dbkit/tests"]
+markers = [
+    "slow: tests that may take several minutes (DB2 first-boot, Oracle init)",
+    "infra: live-VM tests — require Lima VMs to be running",
+    "local: tests that target local container runtimes",
+    "target_qemu: tests that run against Lima QEMU backend (forgedb-qemu)",
+    "target_native: tests that run against native Podman (no Lima VM)",
+    "aws: tests that hit real AWS APIs — require --live and valid AWS credentials",
+    "azure: tests that hit real Azure APIs — require --live and valid Azure credentials",
+    "gcp: tests that hit real GCP APIs — require --live and valid GCP credentials",
+    "ux: fast user-experience tests — no containers or cloud credentials required",
+]
+
+[tool.ruff.lint]
+ignore = ["E701"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+exclude = ["forgedb.dbkit.tests", "forgedb.dbkit.tests.*"]
+
+[tool.setuptools.package-data]
+forgedb = ["core/engines.yaml", "container/host_setup/*.yml"]
+
+[project.scripts]
+forgedb            = "forgedb.cli:app"
+forgedb-quota      = "forgedb.clouds.quota:_cli_main"
+forgedb-server     = "forgedb.mcp.server:main"
+forgedb-server-sse = "forgedb.mcp.server:sse_main"
